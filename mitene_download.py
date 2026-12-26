@@ -18,15 +18,47 @@ from collections.abc import Awaitable
 import aiohttp
 
 
-async def gather_with_concurrency(n: int, *tasks: Awaitable[None]) -> None:
+ERROR_BODY_SNIPPET_BYTES = 1024
+ERROR_BODY_SNIPPET_CHARS = 500
+REDACTED_HEADERS = {"set-cookie"}
+
+
+async def log_http_error(
+  r: aiohttp.ClientResponse,
+  media_name: str,
+  url: str,
+) -> None:
+  """Log diagnostic details for a non-2xx HTTP response."""
+  redacted_headers = {
+    k: ("[redacted]" if k.lower() in REDACTED_HEADERS else v)
+    for k, v in r.headers.items()
+  }
+  raw_body = await r.content.read(ERROR_BODY_SNIPPET_BYTES)
+  body_snippet = raw_body.decode("utf-8", errors="replace")[:ERROR_BODY_SNIPPET_CHARS]
+  print(
+    f"Error downloading {media_name} ({url}): "
+    f"HTTP {r.status} {r.reason}\n"
+    f"  Headers: {json.dumps(redacted_headers, ensure_ascii=False)}\n"
+    f"  Body snippet: {body_snippet!r}",
+    file=sys.stderr,
+    flush=True,
+  )
+
+
+async def gather_with_concurrency(
+  n: int, *tasks: Awaitable[tuple[str, int, str] | None]
+) -> list[tuple[str, int, str]]:
   """Like asyncio.gather but limit the number of concurent tasks."""
   semaphore = asyncio.Semaphore(n)
 
-  async def sem_task(task: Awaitable[None]) -> None:
+  async def sem_task(
+    task: Awaitable[tuple[str, int, str] | None],
+  ) -> tuple[str, int, str] | None:
     async with semaphore:
-      await task
+      return await task
 
-  await asyncio.gather(*(sem_task(task) for task in tasks))
+  results = await asyncio.gather(*(sem_task(task) for task in tasks))
+  return [result for result in results if result is not None]
 
 
 async def download_media(
@@ -36,22 +68,31 @@ async def download_media(
   media_name: str,
   took_at: str,  # Add this parameter
   verbose: bool,
-) -> None:
-  """Download one media from URL"""
+) -> tuple[str, int, str] | None:
+  """Download one media from URL. Returns (media_name, status, url) if skipped."""
   if not os.path.exists(destination_filename):
     if verbose:
       print(f"Downloading {media_name} ⏳", flush=True)
-    r = await session.get(url)
-    r.raise_for_status()
-    tmp = destination_filename + ".tmp"
-    f = await asyncio.to_thread(open, tmp, "wb")
-    try:
-      async for chunk in r.content.iter_chunked(1024):
-        await asyncio.to_thread(f.write, chunk)
-    finally:
-      await asyncio.to_thread(f.close)
-    os.rename(tmp, destination_filename)
-    
+    async with session.get(url) as r:
+      if not (200 <= r.status < 300):
+        await log_http_error(r, media_name, url)
+        if r.status in (403, 404):
+          print(
+            f"Skipping {media_name} after HTTP {r.status}",
+            file=sys.stderr,
+            flush=True,
+          )
+          return (media_name, r.status, url)
+        r.raise_for_status()
+      tmp = destination_filename + ".tmp"
+      f = await asyncio.to_thread(open, tmp, "wb")
+      try:
+        async for chunk in r.content.iter_chunked(1024):
+          await asyncio.to_thread(f.write, chunk)
+      finally:
+        await asyncio.to_thread(f.close)
+      os.rename(tmp, destination_filename)
+
     # Set file modification time from tookAt
     if took_at:
       try:
@@ -61,9 +102,11 @@ async def download_media(
       except (ValueError, OSError) as e:
         if verbose:
           print(f"Warning: Could not set timestamp for {media_name}: {e}")
-    
+
   elif verbose:
     print(f"{media_name} already downloaded ✔️", flush=True)
+
+  return None
 
 
 
@@ -200,8 +243,17 @@ async def async_main() -> None:
         break
       page += 1
 
-    await gather_with_concurrency(4, *download_coroutines)
+    failures = await gather_with_concurrency(4, *download_coroutines)
   await session.close()
+  if failures:
+    print(
+      f"\nFailed to download {len(failures)} file(s):",
+      file=sys.stderr,
+      flush=True,
+    )
+    for media_name, status, url in failures:
+      print(f"  - {media_name}: HTTP {status} ({url})", file=sys.stderr, flush=True)
+    sys.exit(1)
 
 def main() -> None:
   asyncio.run(async_main())
